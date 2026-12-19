@@ -13,6 +13,8 @@ from fastapi.responses import PlainTextResponse
 
 
 from platform_components.aggregator.aggregator import Aggregator
+from platform_components.base_fl_participant import require_env
+from platform_components.benchmarking import get_benchmarker
 import asyncio
 import logging
 import pickle
@@ -33,6 +35,7 @@ import warnings
 
 from platform_components.lib.logger.logger_config import configure_logging
 from platform_components.lib.modules.exceptions import NodeInitializationError
+from platform_components.lib.logger.error_handling import get_logger
 
 warnings.filterwarnings("ignore")
 
@@ -50,7 +53,7 @@ app.add_middleware(
 
 
 configure_logging("aggregator_server")
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 logger.setLevel(logging.INFO)  # Excludes WARNING, ERROR, CRITICAL
 
 # Initialize the Aggregator instance
@@ -97,15 +100,13 @@ def init(request: InitRequest):
         node_urls, index = request.nodeUrls, request.index
 
         module_name = os.getenv("MODULE_NAME")
-        module_file = os.getenv("MODULE_FILE")
+        module_file = require_env("MODULE_FILE")
 
-        # module_name, module_file = request.module, request.module_file
-        # db_name = request.db_name
         db_name = os.getenv("LOGICAL_DATABASE")
 
         # Verify filepath exists
-        module_path = os.path.join(aggregator.training_app_dir, module_file)
-        module_path = os.path.join(os.getenv("GITHUB_DIR"), module_path)
+        module_path = os.path.join(require_env("TRAINING_APPLICATION_DIR"), module_file)
+        module_path = os.path.join(require_env("GITHUB_DIR"), module_path)
         if not os.path.exists(module_path):
             raise FileNotFoundError(f"Module '{module_file}' does not exist within the given path: '{module_path}'.")
 
@@ -118,7 +119,7 @@ def init(request: InitRequest):
 
         initialize_nodes(node_urls, index)
 
-        aggregator.set_module_at_index(index, module_name, module_path)
+        aggregator.set_module_at_index(index, module_name, module_file)
         aggregator.initialize_index_on_blockchain(index, module_name, module_path, db_name)
         aggregator.initialize_training_app_on_index(index)
         aggregator.initialize_file_write_paths_on_index(index)
@@ -323,7 +324,7 @@ def start_training(aggregator, initial_params, starting_round, end_round, index)
             # aggregator.store_most_recent_agg_params(initial_params, index, starting_round)
 
             # Then, update aggregator's model at 'index'
-            local_path_of_initial_params = f"{aggregator.file_write_destination}/{index}/{r}-{aggregator.agg_name}_update.json"
+            local_path_of_initial_params = f"{aggregator.file_write_destination}/{index}/{r}-{aggregator.name}_update.json"
             with open(local_path_of_initial_params, "rb") as f:
                 data = pickle.load(f)
 
@@ -333,7 +334,7 @@ def start_training(aggregator, initial_params, starting_round, end_round, index)
                 aggregator.logger.error(f"[{index}] Invalid data or 'newUpdates' missing in Firestore response: {data}")
                 raise ValueError(f"[{index}] Invalid data or 'newUpdates' missing in Firestore response: {data}")
 
-            aggregator.training_apps[index].update_model(weights)
+            aggregator.data_handlers[index].update_model(weights)
 
 
 
@@ -400,6 +401,18 @@ async def update_minParams(request: UpdatedMinParamsRequest):
         )
 
 
+def _node_id_from_params_link(link):
+    """Numeric node id parsed from a submodel path '{round}-{name}_update.json',
+    or None if the name carries no digits."""
+    try:
+        stem = os.path.basename(link).split("_update")[0]   # e.g. "3-node2"
+        name = stem.split("-", 1)[1]                        # "node2"
+        digits = "".join(c for c in name if c.isdigit())
+        return int(digits) if digits else None
+    except Exception:
+        return None
+
+
 async def listen_for_update_agg(min_params, round_number, index):
     """Asynchronously poll for aggregated parameters from the blockchain."""
     logger.info(f"[{index}] listening for updates...")
@@ -408,6 +421,9 @@ async def listen_for_update_agg(min_params, round_number, index):
     # TODO: update min_params here with aggregator.min_params since the update_minParams request doesn't affect here
     #  as of now
     decoded_params = {} # { 'node_params_link': 'decoded_param' }
+    # Submodel arrival times keyed like decoded_params, at the poll loop's ~2s
+    # resolution — feeds first_to_last_arrival_s and straggling_node_id.
+    arrival_ts: dict[str, float] = {}
     check_chances = 5 # Once this reaches <= 0, we will ignore min_params and handle accordingly
     while True:
         try:
@@ -440,6 +456,7 @@ async def listen_for_update_agg(min_params, round_number, index):
                 ]
 
                 # Updates decoded_params with newly fetched decoded params (with node link as key)
+                already_fetched = set(decoded_params)
                 aggregator.fetch_decoded_params(
                     decoded_params_dict=decoded_params,
                     node_param_download_links=node_params_links,
@@ -447,15 +464,33 @@ async def listen_for_update_agg(min_params, round_number, index):
                     rest_ip_ports=rest_ip_ports,
                     index=index
                 )
+                now = time.time()
+                for link in set(decoded_params) - already_fetched:
+                    arrival_ts[link] = now
 
             # If enough parameters or not getting ALL parameters in time, get the URL
             if len(decoded_params) >= min_params or (decoded_params and not check_chances):
+                benchmarker = get_benchmarker()
+                if len(arrival_ts) >= 2:
+                    first_link = min(arrival_ts, key=lambda link: arrival_ts[link])
+                    last_link = max(arrival_ts, key=lambda link: arrival_ts[link])
+                    benchmarker.record_simple_metric(
+                        index, round_number, "agg", "first_to_last_arrival_s",
+                        arrival_ts[last_link] - arrival_ts[first_link])
+                    straggler = _node_id_from_params_link(last_link)
+                    if straggler is not None:
+                        benchmarker.record_simple_metric(
+                            index, round_number, "agg", "straggling_node_id", straggler)
 
+                aggregation_started = time.time()
                 aggregated_params_link = aggregator.aggregate_model_params(
                     decoded_params=list(decoded_params.values()),
                     round_number=round_number,
                     index=index
                 )
+                benchmarker.record_simple_metric(
+                    index, round_number, "agg", "aggregation_time_s",
+                    time.time() - aggregation_started)
                 return aggregated_params_link
 
             # TODO: Adjust this to decrement with >=0 decoded params, but based on nodes' training process
