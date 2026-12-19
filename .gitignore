@@ -6,9 +6,16 @@ edgefl/tmp_dir/
 edgefl/logs/
 .idea/
 edgefl/data/chest_xrays_bbox/raw/
+.venv/
+venv/
+.vscode/
+# Harness: per-machine profile + generated run artifacts
+edgefl/harness/host_profile.py
+edgefl/harness/runs/
 edgefl/data/shakespeare/input.txt
 edgefl/data/shakespeare/publish_state.json
 edgefl/data/medmnist/*.npz
 edgefl/data/medmnist/*.part
+edgefl/data/medmnist/bloodmnist.npz
 edgefl/data/medmnist/publish_state.json
 edgefl/data/medmnist/published_images/
